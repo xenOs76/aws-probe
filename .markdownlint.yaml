@@ -1,0 +1,8 @@
+---
+# https://github.com/DavidAnson/markdownlint/blob/main/doc/Rules.md
+default: true
+MD013: false # line length — tables, URLs, and changelog entries are often long
+MD024:
+  siblings_only: true # allow repeated headings across changelog sections
+MD033: false # inline HTML (e.g. README logo and <details>)
+MD060: false # table column alignment — too strict for hand-written tables

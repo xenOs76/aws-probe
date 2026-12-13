@@ -35,6 +35,9 @@ builds:
     goarch:
       - amd64
       - arm64
+    ignore:
+      - goos: darwin
+        goarch: amd64
     ldflags:
       - -s -w -X github.com/xenos76/aws-probe/internal/cmd.Version={{.Version}}
 
@@ -53,6 +56,11 @@ checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
   algorithm: sha256
 
+sboms:
+  - artifacts: archive
+  - id: source
+    artifacts: source
+
 nfpms:
   - maintainer: Zeno Belli <xeno@os76.xyz>
     vendor: xenos76 on Github
@@ -62,6 +70,7 @@ nfpms:
     formats:
       - deb
       - rpm
+      - apk
     contents:
       - src: completions/aws-probe.bash
         dst: /etc/bash_completion.d/aws-probe
@@ -70,6 +79,64 @@ nfpms:
       - src: completions/aws-probe.zsh
         dst: /usr/share/zsh/site-functions/_aws-probe
     release: "1"
+    # Native dpkg-sig / rpm --checksig. Empty GPG_KEY_FILE skips signing on snapshot.
+    # Passphrase: NFPM_PASSPHRASE (or NFPM_*_PASSPHRASE).
+    deb:
+      signature:
+        key_file: '{{ envOrDefault "GPG_KEY_FILE" "" }}'
+    rpm:
+      signature:
+        key_file: '{{ envOrDefault "GPG_KEY_FILE" "" }}'
+    apk:
+      signature:
+        key_file: '{{ envOrDefault "GPG_KEY_FILE" "" }}'
+
+signs:
+  - id: checksums
+    cmd: gpg
+    artifacts: checksum
+    args:
+      - "--batch"
+      - "--pinentry-mode"
+      - "loopback"
+      - "--passphrase"
+      - "{{ .Env.GPG_PASSPHRASE }}"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+  - id: packages
+    cmd: gpg
+    artifacts: package
+    args:
+      - "--batch"
+      - "--pinentry-mode"
+      - "loopback"
+      - "--passphrase"
+      - "{{ .Env.GPG_PASSPHRASE }}"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+  - id: source
+    cmd: gpg
+    artifacts: source
+    args:
+      - "--batch"
+      - "--pinentry-mode"
+      - "loopback"
+      - "--passphrase"
+      - "{{ .Env.GPG_PASSPHRASE }}"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
 
 homebrew_casks:
   - repository:

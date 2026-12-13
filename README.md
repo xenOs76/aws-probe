@@ -34,39 +34,68 @@ go install github.com/xenos76/aws-probe@latest
 
 Release binaries and DEB, RPM, APK packages can be downloaded from the
 [repo's releases section](https://github.com/xenOs76/aws-probe/releases).\
-Binaries and packages are built for Linux and MacOS, `amd64` and `arm64`.
+Binaries and packages are built for Linux (`amd64`, `arm64`) and macOS
+(`arm64`).
 
-### APT
+### APT (Debian / Ubuntu)
 
-Configure the repo the following way:
+Import the OS76 repository GPG signing key and configure the APT source:
 
 ```shell
-echo "deb [trusted=yes] https://repo.os76.xyz/apt stable main" | sudo tee /etc/apt/sources.list.d/os76.list
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://repo.os76.xyz/keys/os76-repo.gpg | sudo tee /etc/apt/keyrings/os76-repo.gpg >/dev/null
+cat <<'EOF' | sudo tee /etc/apt/sources.list.d/os76.sources >/dev/null
+Types: deb
+URIs: https://repo.os76.xyz/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/os76-repo.gpg
+EOF
 ```
 
-then:
+Then install `aws-probe`:
 
 ```shell
 sudo apt-get update && sudo apt-get install -y aws-probe
 ```
 
-### YUM
+### YUM / DNF (RHEL / Rocky / Fedora)
 
-Configure the repo the following way:
+Configure the signed repository (with both package and metadata GPG
+verification enabled):
 
 ```shell
-echo '[os76]
+cat <<'EOF' | sudo tee /etc/yum.repos.d/os76.repo >/dev/null
+[os76]
 name=OS76 Yum Repo
 baseurl=https://repo.os76.xyz/yum/$basearch/
 enabled=1
-gpgcheck=0
-repo_gpgcheck=0' | sudo tee /etc/yum.repos.d/os76.repo
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://repo.os76.xyz/keys/os76-repo.asc
+EOF
 ```
 
-then:
+Then install `aws-probe`:
 
 ```shell
-sudo yum install aws-probe
+sudo dnf makecache && sudo dnf install -y aws-probe
+```
+
+### APK (Alpine Linux)
+
+Import the OS76 APK RSA signing key and add the repository:
+
+```shell
+sudo curl -fsSL https://repo.os76.xyz/keys/repo@os76.xyz.rsa.pub \
+  -o /etc/apk/keys/repo@os76.xyz.rsa.pub
+echo "https://repo.os76.xyz/apk" | sudo tee -a /etc/apk/repositories >/dev/null
+```
+
+Then install `aws-probe`:
+
+```shell
+sudo apk update && sudo apk add aws-probe
 ```
 
 ### Homebrew
@@ -287,6 +316,31 @@ aws-probe mcp
 | `aws_probe_prompt_cloudfront_cert_report` | CloudFront TLS/cert review workflow                   |
 
 Resources: `aws-probe://docs/agents`, `aws-probe://docs/cli-reference`.
+
+## Verifying Releases
+
+GitHub Releases publish SHA-256 checksums (`*_checksums.txt`), Syft SBOMs
+(`*.sbom.json`), and SLSA build provenance attestations for release archives and
+packages (`.tar.gz`, `.deb`, `.rpm`, `.apk`).
+
+### SLSA Build Provenance
+
+Verify that a downloaded release archive, package, or SBOM was built by the
+official GitHub Actions release workflow using the [GitHub CLI](https://cli.github.com/):
+
+```shell
+gh attestation verify <asset> --repo xenos76/aws-probe
+```
+
+### SHA-256 Checksums
+
+Download `aws-probe_<version>_checksums.txt` alongside your release asset from
+the [releases page](https://github.com/xenOs76/aws-probe/releases) and verify
+the file integrity:
+
+```shell
+sha256sum --ignore-missing -c aws-probe_<version>_checksums.txt
+```
 
 ## License
 
