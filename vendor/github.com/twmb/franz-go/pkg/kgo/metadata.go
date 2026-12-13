@@ -15,6 +15,34 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo/internal/xsync"
 )
 
+// PartitionMetadata contains information about a partition and its replicas.
+//
+// This mirrors kadm.PartitionDetail as a general type in kgo, alongside
+// TopicMetadata and BrokerMetadata.
+type PartitionMetadata struct {
+	Topic     string // Topic is the topic containing this partition.
+	Partition int32  // Partition is the partition number.
+
+	Leader          int32   // Leader is the broker leader, if there is one, otherwise -1.
+	LeaderEpoch     int32   // LeaderEpoch is the epoch of the broker leader, or -1 if the broker does not support leader epochs.
+	Replicas        []int32 // Replicas is the set of replica brokers.
+	ISR             []int32 // ISR is the set of in sync replica brokers.
+	OfflineReplicas []int32 // OfflineReplicas is the set of offline replica brokers.
+
+	Err error // Err is non-nil if the partition currently has a load error.
+}
+
+// TopicMetadata contains information about a topic and its partitions.
+//
+// This mirrors kadm.TopicDetail as a general type in kgo, alongside
+// PartitionMetadata and BrokerMetadata.
+type TopicMetadata struct {
+	Topic      string              // Topic is the topic name.
+	ID         [16]byte            // ID is the topic ID; all zero if the broker does not support topic IDs.
+	Partitions []PartitionMetadata // Partitions contains metadata for the topic's partitions, ordered by partition.
+	Err        error               // Err is non-nil if the topic currently has a load error.
+}
+
 type metawait struct {
 	mu         xsync.Mutex
 	c          *sync.Cond
@@ -144,6 +172,12 @@ func (cl *Client) dowaitmeta(ctx context.Context, wait time.Duration, force bool
 	cl.metawait.c.Broadcast()
 }
 
+// triggerUpdateMetadata queues a metadata update, which the metadata loop runs
+// once MetadataMinAge has passed since the last update. If must is false and
+// metadata was updated within MetadataMinAge, we drop the trigger and return
+// false. A caller retrying a failure that the last update may not have fixed,
+// such as a dead leader, passes true: a dropped trigger leaves metadata stale
+// until the next failure triggers again.
 func (cl *Client) triggerUpdateMetadata(must bool, why string) bool {
 	if !must {
 		cl.metawait.mu.Lock()
@@ -164,6 +198,42 @@ func (cl *Client) triggerUpdateMetadataNow(why string) {
 	select {
 	case cl.updateMetadataNowCh <- why:
 	default:
+	}
+}
+
+// Deletes the sink and source of every broker that is no longer in metadata
+// once nothing uses them, so that a cluster replacing brokers with new IDs
+// does not grow sinksAndSources for the life of the client. An entry that
+// still has partitions, cursors, or purged acks to send stays until a later
+// update finds the entry empty. We kill a source before we forget it: a
+// share source's fetch loop can still be running, and the source must not
+// write to a broker that returns under the same ID.
+//
+// Only the metadata goroutine moves partitions onto an entry, and we run on
+// it, so nothing is added to an entry between our check and our delete. The
+// exception is a preferred replica move, which can also recreate its
+// leader's entry, and which keeps sinksAndSourcesMu locked from its lookup
+// through adding its cursor.
+func (cl *Client) pruneSinksAndSources() {
+	known := make(map[int32]struct{})
+	cl.brokersMu.RLock()
+	for _, bs := range [][]*broker{cl.brokers, cl.loadSeeds()} {
+		for _, b := range bs {
+			known[b.meta.NodeID] = struct{}{}
+		}
+	}
+	cl.brokersMu.RUnlock()
+
+	cl.sinksAndSourcesMu.Lock()
+	defer cl.sinksAndSourcesMu.Unlock()
+	for id, sns := range cl.sinksAndSources {
+		if _, ok := known[id]; ok {
+			continue
+		}
+		if sns.sink.empty() && sns.source.empty() {
+			sns.source.kill()
+			delete(cl.sinksAndSources, id)
+		}
 	}
 }
 
@@ -249,11 +319,14 @@ loop:
 
 		retryWhy, err := cl.updateMetadata()
 		lastAt = time.Now()
+		if err == nil {
+			cl.pruneSinksAndSources()
+		}
 		if retryWhy != nil || err != nil {
 			// If err is non-nil, the metadata request failed
 			// itself and already retried 3x; we do not loop more.
 			//
-			// If err is nil, the a topic or partition had a load
+			// If err is nil, a topic or partition had a load
 			// error and is perhaps still being created. We retry a
 			// few more times to give Kafka a chance to figure
 			// things out. By default this will put us at 2s of
@@ -261,6 +334,13 @@ loop:
 			// still fail we will fall into the slower update below
 			// which waits (default) 5s between tries.
 			if now && err == nil && nowTries < 8 {
+				// This round merged: the metadata we just fetched was
+				// applied. Signal it and run the consumer's update hook
+				// before looping, otherwise everything waiting on a
+				// metadata update sleeps through every one of these
+				// rounds even though each of them updated.
+				cl.metawait.signal()
+				cl.consumer.doOnMetadataUpdate()
 				wait := min(cl.cfg.metadataMinAge, 250*time.Millisecond)
 				cl.cfg.logger.Log(LogLevelDebug, "immediate metadata update had inner errors, re-updating",
 					"errors", retryWhy.reason(""),
@@ -358,18 +438,19 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// If the user has auto topic creation while producing AND is consuming
 	// via regex, we need to send a separate metadata request with unknown
 	// produce topics before our standard metadata request. The standard
-	// metadata request is send with a nil Topics field (requesting all),
+	// metadata request is sent with a nil Topics field (requesting all),
 	// which prevents us from ever creating the topics.
 	var unknownCreateResp map[string]*metadataTopic
 	if all && cl.cfg.allowAutoTopicCreation {
+		// We must not issue the request with unknownTopicsMu locked:
+		// on failure, bumpMetadataFailForTopics locks it.
 		cl.producer.unknownTopicsMu.Lock()
-		if len(cl.producer.unknownTopics) > 0 {
-			unknownTopics := make([]string, 0, len(cl.producer.unknownTopics))
-			for unknown := range cl.producer.unknownTopics {
-				unknownTopics = append(unknownTopics, unknown)
-			}
+		unknownTopics := slices.Collect(maps.Keys(cl.producer.unknownTopics))
+		cl.producer.unknownTopicsMu.Unlock()
+
+		if len(unknownTopics) > 0 {
 			var err error
-			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics)
+			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
 			if err != nil {
 				// We bump all produce topics even though we
 				// only explicitly requested unknown ones; this
@@ -381,10 +462,9 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 				)
 			}
 		}
-		cl.producer.unknownTopicsMu.Unlock()
 	}
 
-	latest, err := cl.fetchTopicMetadata(all, reqTopics)
+	latest, err := cl.fetchTopicMetadata(all, reqTopics, true) // prune: yes; everything we track, so anything else is unwanted
 	if err != nil {
 		cl.bumpMetadataFailForTopics( // bump load failures for all topics
 			tpsProducerLoad,
@@ -410,37 +490,22 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// retain their ID mapping from prior responses.
 	//
 	// If a topic was deleted and recreated, the broker returns a new
-	// ID for the same name. We do NOT add the new ID if the old ID
-	// is still present - the old mapping is preserved until the user
-	// explicitly purges via PurgeTopicsFromClient. This avoids having
-	// two IDs for the same topic name.
+	// ID for the same name and the name moves to it: every reader of
+	// this map wants the ID the broker uses now (a KIP-848 or share
+	// group heartbeat assigns the topic by its new ID). The old ID is
+	// dropped, so the map holds one entry per name.
 	{
 		old := cl.id2tMap()
 		merged := make(map[[16]byte]string, len(old)+len(latest))
-		maps.Copy(merged, old)
-
-		// Build the set of topic names that already have an ID.
-		knownNames := make(map[string]struct{}, len(merged))
-		for _, name := range merged {
-			knownNames[name] = struct{}{}
+		for id, name := range old {
+			if mt, ok := latest[name]; !ok || mt.id == noID || mt.id == id {
+				merged[id] = name
+			}
 		}
-
 		for _, mt := range latest {
-			if mt.id == ([16]byte{}) {
-				continue
+			if mt.id != noID {
+				merged[mt.id] = mt.topic
 			}
-			if _, exists := knownNames[mt.topic]; exists {
-				// This name already has an ID in the map.
-				// Only update if it's the same ID (normal
-				// case), skip if it's a different ID
-				// (recreated topic).
-				if _, sameID := merged[mt.id]; sameID {
-					merged[mt.id] = mt.topic
-				}
-				continue
-			}
-			merged[mt.id] = mt.topic
-			knownNames[mt.topic] = struct{}{}
 		}
 		cl.id2t.Store(merged)
 	}
@@ -450,24 +515,12 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// that we will store the topics at the end of our metadata update.
 	tpsConsumerLoad := tpsConsumer.load()
 	if all {
-		allTopics := make([]string, 0, len(latest))
-		for topic, mt := range latest {
-			// loadErr should only be non-nil when requesting all
-			// topics if this is with auto-topic-creation && the
-			// creation failed. That is, we should not consume the
-			// topic since we just tried creating it and creating
-			// it failed.
-			if mt.loadErr == nil {
-				allTopics = append(allTopics, topic)
-			}
-		}
-
 		// We filter out topics will not match any of our regex's.
 		// This ensures that the `tps` field does not contain topics
 		// we will never use (the client works with misc. topics in
 		// there, but it's better to avoid it -- and allows us to use
 		// `tps` in GetConsumeTopics).
-		allTopics = c.filterMetadataAllTopics(allTopics)
+		allTopics := c.filterMetadataAllTopics(latest)
 
 		tpsConsumerLoad = tpsConsumer.ensureTopics(allTopics)
 		defer tpsConsumer.storeData(tpsConsumerLoad)
@@ -663,8 +716,8 @@ func (mp metadataPartition) newPartition(cl *Client, kind partitionKind) *topicP
 
 // fetchTopicMetadata fetches metadata for all reqTopics and returns new
 // topicPartitionsData for each topic.
-func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string) (map[string]*metadataTopic, error) {
-	_, meta, err := cl.fetchMetadataByName(cl.ctx, all, reqTopics, nil)
+func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (map[string]*metadataTopic, error) {
+	_, meta, err := cl.fetchMetadataByName(cl.ctx, all, reqTopics, prune, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -675,6 +728,11 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string) (map[string]*
 	// can validate it per OffsetForLeaderEpoch. Some brokers may have an
 	// odd set of support.
 	useLeaderEpoch := cl.supportsOffsetForLeaderEpoch()
+
+	brokers := make(map[int32]struct{}, len(meta.Brokers))
+	for i := range meta.Brokers {
+		brokers[meta.Brokers[i].NodeID] = struct{}{}
+	}
 
 	for i := range meta.Topics {
 		topicMeta := &meta.Topics[i]
@@ -699,8 +757,8 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string) (map[string]*
 		}
 
 		// This 249 limit is in Kafka itself, we copy it here to rely on it while producing.
-		if len(topic) > 249 {
-			mt.loadErr = fmt.Errorf("invalid long topic name of (len %d) greater than max allowed 249", len(topic))
+		if len(topic) > maxTopicLen {
+			mt.loadErr = fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(topic), maxTopicLen)
 			continue
 		}
 
@@ -723,8 +781,13 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string) (map[string]*
 
 		for i := range topicMeta.Partitions {
 			partMeta := &topicMeta.Partitions[i]
+			// Before Kafka 2.4 (Metadata v9), a reassignment can leave
+			// Metadata answering a stale leader epoch (KAFKA-9212). The
+			// leader answers FENCED_LEADER_EPOCH to any request that
+			// sends the stale epoch, so, as Kafka's client does, we do
+			// not use the epoch below v9.
 			leaderEpoch := partMeta.LeaderEpoch
-			if meta.Version < 7 || !useLeaderEpoch {
+			if meta.Version < 9 || !useLeaderEpoch {
 				leaderEpoch = -1
 			}
 			mp := metadataPartition{
@@ -734,6 +797,18 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string) (map[string]*
 				loadErr:     partMeta.ErrorCode,
 				leader:      partMeta.Leader,
 				leaderEpoch: leaderEpoch,
+			}
+			// Kafka only names a partition leader that is in Brokers:
+			// a leader that is not an alive broker is reported as
+			// LEADER_NOT_AVAILABLE with leader -1. #1526 reports
+			// Redpanda naming a leader it did not list for minutes
+			// after a network partition healed. We have no address
+			// for such a leader, so we report the partition as Kafka
+			// would.
+			if mp.loadErr == 0 {
+				if _, ok := brokers[mp.leader]; !ok {
+					mp.loadErr = kerr.LeaderNotAvailable.Code
+				}
 			}
 			if mp.loadErr != 0 {
 				mp.leader = unknownSeedID(0) // ensure every records & cursor can use a sink or source
@@ -748,7 +823,9 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string) (map[string]*
 				cl.sinksAndSources[mp.leader] = sns
 			}
 			for _, replica := range partMeta.Replicas {
-				if replica < 0 {
+				// A replica missing from Brokers has no address, and
+				// skipping it keeps made-up IDs out of the map.
+				if _, ok := brokers[replica]; !ok || replica < 0 {
 					continue
 				}
 				if _, exists = cl.sinksAndSources[replica]; !exists {
@@ -781,6 +858,12 @@ func (cl *Client) mergeTopicPartitions(
 ) {
 	isProduce := kind == partitionKindProduce
 	isShare := kind == partitionKindShare
+	// The logger is an interface, so the variadic slice and the interface
+	// boxes for every argument are built at the call site even when the
+	// logger drops the line. The logs below fire once per partition per
+	// metadata refresh, so for a client with many partitions that is
+	// continuous garbage forever; we only pay it if debug is on.
+	debug := cl.cfg.logger.Level() >= LogLevelDebug
 	lv := *l.load() // copy so our field writes do not collide with reads
 
 	r := mt.newPartitions(cl, kind)
@@ -827,6 +910,52 @@ func (cl *Client) mergeTopicPartitions(
 		lv.writablePartitions = r.writablePartitions
 	}()
 
+	// We never adopt new topic IDs from recreated topics. Users must purge
+	// and re-add the topic if they want them to work.
+	//
+	// When we detect recreation, we permanently save the original ID we
+	// saw into recreatedFrom. This allows us to fail producing/consuming
+	// going forward.
+	//
+	//   * For consumers, stopping our consumer session and restarting it
+	//     removes the topic from any broker fetch session state.
+	//   * For producers, we fail anything client side ourselves. It is
+	//     possible that a few records will get through to the new topic
+	//     due to automatic OOOSN recovery before metadata catches it and
+	//     locks.
+	//   * Any active transaction will be failed.
+	if lv.recreatedFrom == noID && r.id != noID && len(lv.partitions) > 0 {
+		var oldID [16]byte
+		switch kind {
+		case partitionKindProduce:
+			oldID = lv.partitions[0].records.topicID
+		case partitionKindShare:
+			oldID = lv.partitions[0].shareCursor.topicID
+		default:
+			oldID = lv.partitions[0].cursor.topicID
+		}
+		if oldID != noID && oldID != r.id {
+			lv.recreatedFrom = oldID
+			if kind == partitionKindConsume {
+				css.stop()
+			}
+			if isProduce {
+				for _, tp := range lv.partitions {
+					tp.records.abandon(kerr.UnknownTopicID)
+				}
+				if cl.cfg.txnID != nil {
+					cl.producer.noteRecreatedInTxn(topic, lv.partitions)
+				}
+			}
+			cl.cfg.logger.Log(LogLevelWarn, "metadata has a new ID for a topic we already hold: the topic was deleted and recreated; we do not adopt the new ID, the topic fails with UNKNOWN_TOPIC_ID until it is purged and re-added",
+				"topic", topic,
+				"old_id", topicID(oldID),
+				"new_id", topicID(r.id),
+			)
+		}
+	}
+	recreated := lv.recreatedFrom != noID
+
 	// We should have no deleted partitions, but there are two cases where
 	// we could.
 	//
@@ -835,8 +964,11 @@ func (cl *Client) mergeTopicPartitions(
 	//
 	// 2) a topic was deleted and recreated with fewer partitions
 	//
-	// Both of these scenarios should be rare to non-existent, and we do
-	// nothing if we encounter them.
+	// Case 1 is temporary and heals on a later refresh; case 2 is
+	// permanent. Below, we keep the missing partition around either way.
+	// For producers we bump its load error, which fails buffered records
+	// only once the unknown fail limit trips (so case 1 does not fail
+	// records); consumers keep consuming through the existing cursor.
 
 	// Migrating topicPartitions is a little tricky because we have to
 	// worry about underlying pointers that may currently be loaded.
@@ -851,9 +983,11 @@ func (cl *Client) mergeTopicPartitions(
 			// consuming, the partition is part of a group or part
 			// of what was loaded for direct consuming.
 			//
-			// We only clear a partition if it is purged from the
-			// client (which can happen automatically for consumers
-			// if the user opted into ConsumeRecreatedTopics).
+			// We only clear a partition if the topic is purged from
+			// the client, either manually via PurgeTopicsFromClient
+			// or automatically for regex consumers when the topic
+			// has been missing from metadata for longer than
+			// ConsiderMissingTopicDeletedAfter.
 			dup := *oldTP
 			newTP := &dup
 			newTP.loadErr = errMissingMetadataPartition
@@ -871,6 +1005,11 @@ func (cl *Client) mergeTopicPartitions(
 			continue
 		}
 		newTP := r.partitions[part]
+
+		if isProduce && recreated {
+			*newTP = *oldTP
+			continue
+		}
 
 		// Like above for the entire topic, an individual partition
 		// can have a load error. Unlike for the topic, individual
@@ -895,11 +1034,51 @@ func (cl *Client) mergeTopicPartitions(
 		// fetched from an out of date broker. We just keep the old
 		// information.
 		if newTP.leaderEpoch < oldTP.leaderEpoch {
-			// If we repeatedly rewind, then perhaps the cluster
-			// entered some bad state and lost forward progress.
-			// We will log & allow the rewind to allow the client
-			// to continue; other requests may encounter fenced
-			// epoch errors (and respectively recover).
+			// A negative leader epoch is the "no leader" sentinel
+			// (Kafka uses -1): the partition is momentarily
+			// leaderless, e.g. mid-election after every replica
+			// restarted in a full cluster bounce. This is not a
+			// genuinely older epoch, so we must not treat it as a
+			// rewind. If we counted it toward maxEpochRewinds, then
+			// after enough leaderless refreshes we would fall through
+			// below and accept -1 as the partition's leader epoch --
+			// which is unsafe. A cursor at leader epoch -1 opts out of
+			// KIP-320 fencing: migrateCursorTo skips
+			// OffsetForLeaderEpoch validation for a negative new epoch,
+			// so a genuine log truncation during the leaderless window
+			// would go undetected (no ErrDataLoss), and the consumer
+			// would then fetch at a stale offset with currentLeaderEpoch
+			// -1 (which brokers never fence) and stall at the high
+			// watermark. Instead we keep our last known real leader and
+			// epoch and signal a retry; once a real epoch (>= old)
+			// reappears, normal validation runs and detects any
+			// truncation.
+			//
+			// A response below Metadata v9 has epoch -1 as well.
+			// During a rolling upgrade across Kafka 2.4, we keep
+			// what an upgraded broker told us.
+			if newTP.leaderEpoch < 0 {
+				cl.cfg.logger.Log(LogLevelDebug, "metadata has a leader epoch of -1 (no leader); keeping our last known leader and epoch until a leader is elected",
+					"topic", topic,
+					"partition", part,
+					"old_leader_epoch", oldTP.leaderEpoch,
+				)
+				*newTP = *oldTP
+				retryWhy.add(topic, int32(part), errNoLeaderEpoch)
+				continue
+			}
+
+			// Otherwise newTP.leaderEpoch is a real (>= 0) epoch that
+			// is merely lower than ours. That can be the current
+			// reality: issue #119 saw an unclean leader election
+			// briefly surface a higher epoch from a broker that then
+			// died, leaving the surviving cluster on a real, lower
+			// epoch. Permanently refusing it stranded the client in an
+			// unrecoverable metadata loop, so if we repeatedly rewind we
+			// accept it to allow the client to continue. Unlike the -1
+			// sentinel handled above, a real lower epoch self-corrects
+			// downstream: consume sees FENCED_LEADER_EPOCH (and reports
+			// data loss) and produce sees NOT_LEADER_FOR_PARTITION.
 			//
 			// Five is a pretty low amount of retries, but since
 			// we iterate through known brokers, this basically
@@ -929,7 +1108,6 @@ func (cl *Client) mergeTopicPartitions(
 		}
 
 		if !isProduce {
-			var noID [16]byte
 			var newID, oldID [16]byte
 			if isShare {
 				newID = newTP.shareCursor.topicID
@@ -955,12 +1133,14 @@ func (cl *Client) mergeTopicPartitions(
 		// If the tp data equals the old, then the sink / source is the
 		// same, because the sink/source is from the tp leader.
 		if newTP.topicPartitionData == oldTP.topicPartitionData {
-			cl.cfg.logger.Log(LogLevelDebug, "metadata refresh has identical topic partition data",
-				"topic", topic,
-				"partition", part,
-				"leader", newTP.leader,
-				"leader_epoch", newTP.leaderEpoch,
-			)
+			if debug {
+				cl.cfg.logger.Log(LogLevelDebug, "metadata refresh has identical topic partition data",
+					"topic", topic,
+					"partition", part,
+					"leader", newTP.leader,
+					"leader_epoch", newTP.leaderEpoch,
+				)
+			}
 			switch kind {
 			case partitionKindProduce:
 				newTP.records = oldTP.records
@@ -971,21 +1151,23 @@ func (cl *Client) mergeTopicPartitions(
 				newTP.cursor = oldTP.cursor // unlike records, there is no failing state for a cursor
 			}
 		} else {
-			cl.cfg.logger.Log(LogLevelDebug, "metadata refresh topic partition data changed",
-				"topic", topic,
-				"partition", part,
-				"new_leader", newTP.leader,
-				"new_leader_epoch", newTP.leaderEpoch,
-				"old_leader", oldTP.leader,
-				"old_leader_epoch", oldTP.leaderEpoch,
-			)
+			if debug {
+				cl.cfg.logger.Log(LogLevelDebug, "metadata refresh topic partition data changed",
+					"topic", topic,
+					"partition", part,
+					"new_leader", newTP.leader,
+					"new_leader_epoch", newTP.leaderEpoch,
+					"old_leader", oldTP.leader,
+					"old_leader_epoch", oldTP.leaderEpoch,
+				)
+			}
 			switch kind {
 			case partitionKindProduce:
 				oldTP.migrateProductionTo(newTP) // migration clears failing state
 			case partitionKindShare:
 				oldTP.migrateShareCursorTo(cl, newTP)
 			default:
-				oldTP.migrateCursorTo(newTP, css)
+				oldTP.migrateCursorTo(newTP, css, recreated)
 			}
 		}
 	}
@@ -1010,36 +1192,54 @@ func (cl *Client) mergeTopicPartitions(
 			}
 			retryWhy.add(topic, newTP.partition(), newTP.loadErr)
 		}
+		if recreated {
+			switch kind {
+			case partitionKindProduce:
+				newTP.records.topicID = lv.recreatedFrom
+			case partitionKindShare:
+				newTP.shareCursor.topicID = lv.recreatedFrom
+			default:
+				newTP.cursor.topicID = lv.recreatedFrom
+			}
+		}
 		switch kind {
 		case partitionKindProduce:
-			if newTP.records.recBufsIdx == -1 {
+			if recreated {
+				newTP.records.abandon(kerr.UnknownTopicID)
+			} else if newTP.records.recBufsIdx == -1 {
 				newTP.records.sink.addRecBuf(newTP.records)
-				cl.cfg.logger.Log(LogLevelDebug, "metadata refresh new produce partition",
-					"topic", topic,
-					"partition", newTP.partition(),
-					"leader", newTP.leader,
-					"leader_epoch", newTP.leaderEpoch,
-				)
+				if debug {
+					cl.cfg.logger.Log(LogLevelDebug, "metadata refresh new produce partition",
+						"topic", topic,
+						"partition", newTP.partition(),
+						"leader", newTP.leader,
+						"leader_epoch", newTP.leaderEpoch,
+					)
+				}
 			}
 		case partitionKindShare:
 			if newTP.shareCursor.cursorsIdx == -1 {
 				newTP.shareCursor.source.Load().addShareCursor(newTP.shareCursor)
-				cl.cfg.logger.Log(LogLevelDebug, "metadata refresh new share consume partition",
-					"topic", topic,
-					"partition", newTP.partition(),
-					"leader", newTP.leader,
-					"leader_epoch", newTP.leaderEpoch,
-				)
+				if debug {
+					cl.cfg.logger.Log(LogLevelDebug, "metadata refresh new share consume partition",
+						"topic", topic,
+						"partition", newTP.partition(),
+						"leader", newTP.leader,
+						"leader_epoch", newTP.leaderEpoch,
+					)
+				}
 			}
 		default:
 			if newTP.cursor.cursorsIdx == -1 {
 				newTP.cursor.source.addCursor(newTP.cursor)
-				cl.cfg.logger.Log(LogLevelDebug, "metadata refresh new consume partition",
-					"topic", topic,
-					"partition", newTP.partition(),
-					"leader", newTP.leader,
-					"leader_epoch", newTP.leaderEpoch,
-				)
+				if debug {
+					cl.cfg.logger.Log(LogLevelDebug, "metadata refresh new consume partition",
+						"topic", topic,
+						"partition", newTP.partition(),
+						"leader", newTP.leader,
+						"leader_epoch", newTP.leaderEpoch,
+					)
+				}
 			}
 		}
 	}
@@ -1048,6 +1248,7 @@ func (cl *Client) mergeTopicPartitions(
 var (
 	errEpochRewind    = errors.New("epoch rewind")
 	errMissingTopicID = errors.New("missing topic ID")
+	errNoLeaderEpoch  = errors.New("no leader epoch")
 )
 
 type multiUpdateWhy map[kerrOrString]map[string]map[int32]struct{}
@@ -1069,6 +1270,18 @@ func (m *multiUpdateWhy) isOnly(err error) bool {
 	return true
 }
 
+func (m *multiUpdateWhy) has(err error) bool {
+	if m == nil {
+		return false
+	}
+	for e := range *m {
+		if errors.Is(err, e.k) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *multiUpdateWhy) add(t string, p int32, err error) {
 	if err == nil {
 		return
@@ -1078,7 +1291,7 @@ func (m *multiUpdateWhy) add(t string, p int32, err error) {
 		*m = make(map[kerrOrString]map[string]map[int32]struct{})
 	}
 	var ks kerrOrString
-	if ke := (*kerr.Error)(nil); errors.As(err, &ke) {
+	if ke, ok := errors.AsType[*kerr.Error](err); ok {
 		ks = kerrOrString{k: ke}
 	} else {
 		ks = kerrOrString{s: err.Error()}

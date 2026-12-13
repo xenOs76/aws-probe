@@ -7,21 +7,27 @@ on:
       - "*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CGO_ENABLED: 0
   DOCKER_CLI_EXPERIMENTAL: "enabled"
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
 
 jobs:
   code-checks:
     uses: ./.github/workflows/codeChecks.yml
+    permissions:
+      contents: read
 
   goreleaser:
     name: GoReleaser release
     runs-on: ubuntu-latest
     needs: [code-checks]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout
@@ -52,11 +58,24 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
+      # Skip GPG signing until signing secrets are configured in GitHub Actions;
+      # signing stanzas remain in .goreleaser.yaml and SLSA provenance is attested below.
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           version: "~> 2"
-          args: release --clean
+          args: release --clean --skip=sign
           workdir: .
         env:
           GITHUB_TOKEN: ${{ secrets.GH_GORELEASER_TOKEN }}
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
+            dist/*.tar.gz
+            dist/*.sbom.json
+            dist/*_checksums.txt
